@@ -42,7 +42,16 @@
 
 ## 构建
 
-源码是无 SDK 依赖的 freestanding 实现（只用公开 ObjC runtime 与手写 libc 声明），因此两条流水线都能出同样的产物：
+源码是无 SDK 依赖的 freestanding 实现（只用公开 ObjC runtime 与手写 libc 声明），所以本机 Linux 就能直出 iOS 的 arm64 dylib，不用等 macOS：
+
+```bash
+sudo apt-get install -y clang lld   # 一次性
+./build.sh                          # 秒级出包
+```
+
+产物 66 KB，`LC_ID_DYLIB = @executable_path/AntiWAUpdate.dylib`，`minos 15.1`，构造器走 `__mod_init_func`，导入符号只有 libSystem/libobjc 的常规项。
+
+备用流水线（GitHub Actions）：
 
 - `macOS arm64`：`macos-15` runner，clang 直编（该 runner 目前长期排队，可能很久不出包）
 - `Linux cross-compile (Mach-O)`：`ubuntu-latest` + clang/lld 直接交叉编译出 arm64 Mach-O dylib，秒级出包，日常用这条
