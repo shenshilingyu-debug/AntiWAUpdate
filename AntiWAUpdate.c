@@ -3,15 +3,15 @@
 //  Suppress WhatsApp's "please update" gate screen and the App Store jump.
 //
 //  Freestanding Objective-C runtime code: no Foundation / UIKit / SDK headers,
-//  so it builds on macOS and cross-builds to a Mach-O dylib on Linux too.
+//  so it cross-builds to an iOS arm64 Mach-O dylib on plain Linux (clang + lld).
 //  Only the public Objective-C runtime is used, so no CydiaSubstrate needed.
 //
-//  Target class (verified against WhatsApp 26.38.74 arm64):
+//  Targets verified against WhatsApp 26.38.74 arm64:
 //    WACustomBlockMessagePresenter
 //      - responseContainsVersionUpgrade:
 //      - presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:
-//      - responseContainsCustomBlockMessage:
 //      - presentCustomBlockScreenWithJsonResult:fromViewController:
+//  Plus a text-level safety net on UILabel, in case the gate is built elsewhere.
 //
 
 typedef signed char BOOL8;
@@ -39,35 +39,59 @@ extern int snprintf(char *str, unsigned long size, const char *format, ...);
 extern int vsnprintf(char *str, unsigned long size, const char *format, __builtin_va_list ap);
 extern long time(long *tloc);
 extern char *strstr(const char *haystack, const char *needle);
+extern unsigned long strlen(const char *s);
 
 /* Darwin constants, hardcoded because <fcntl.h> is not available. */
 #define WA_O_WRONLY 0x0001
 #define WA_O_APPEND 0x0008
 #define WA_O_CREAT 0x0200
 #define WA_F_OK 0
+#define WA_MAX_FD 4
 
-static int gLogFd = -1;
+static int gLogFds[WA_MAX_FD] = { -1, -1, -1, -1 };
 
+/* Write to every log path we managed to open, so at least one is reachable
+   no matter whether the process is sandboxed or not. */
 static void wa_log_open(void)
 {
-    if (gLogFd >= 0) return;
-
-    gLogFd = open("/var/mobile/Library/Logs/AntiWAUpdate.log",
-                  WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
-    if (gLogFd >= 0) return;
+    static int done = 0;
+    if (done) return;
+    done = 1;
 
     const char *home = getenv("HOME");
-    if (home == 0) return;
+    char buf[1200];
 
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/Documents/AntiWAUpdate.log", home);
-    gLogFd = open(path, WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
+    /* 1. jailbreak-style shared log dir */
+    gLogFds[0] = open("/var/mobile/Library/Logs/AntiWAUpdate.log",
+                      WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
+
+    if (home != 0) {
+        /* 2. app container Documents (visible in Filza) */
+        snprintf(buf, sizeof(buf), "%s/Documents/AntiWAUpdate.log", home);
+        gLogFds[1] = open(buf, WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
+
+        /* 3. app container tmp */
+        snprintf(buf, sizeof(buf), "%s/tmp/AntiWAUpdate.log", home);
+        gLogFds[2] = open(buf, WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
+
+        /* marker file: its mere existence proves the dylib got loaded */
+        snprintf(buf, sizeof(buf), "%s/Documents/AntiWAUpdate.loaded", home);
+        int fd = open(buf, WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
+        if (fd >= 0) {
+            const char *mark = "AntiWAUpdate loaded (v3)\n";
+            write(fd, mark, strlen(mark));
+            /* no close(): declared close is unused elsewhere, avoid import churn */
+        }
+    }
+
+    /* 4. global tmp */
+    gLogFds[3] = open("/tmp/AntiWAUpdate.log",
+                      WA_O_WRONLY | WA_O_APPEND | WA_O_CREAT, 0644);
 }
 
 static void wa_log(const char *fmt, ...)
 {
     wa_log_open();
-    if (gLogFd < 0) return;
 
     char line[1400];
     int n = snprintf(line, sizeof(line), "[%ld] ", time((long *)0));
@@ -81,7 +105,10 @@ static void wa_log(const char *fmt, ...)
         line[n++] = '\n';
         line[n] = 0;
     }
-    write(gLogFd, line, (unsigned long)n);
+
+    for (int i = 0; i < WA_MAX_FD; i++) {
+        if (gLogFds[i] >= 0) write(gLogFds[i], line, (unsigned long)n);
+    }
 }
 
 static int wa_disabled(void)
@@ -104,12 +131,26 @@ static int wa_disabled(void)
     return cached;
 }
 
-static const char *wa_str(id_t obj)
+static id_t wa_msg0(id_t obj, const char *sel)
 {
     if (obj == 0) return 0;
-    id_t ns = ((id_t (*)(id_t, SEL_t))objc_msgSend)(obj, sel_registerName("description"));
-    if (ns == 0) return 0;
-    return ((const char *(*)(id_t, SEL_t))objc_msgSend)(ns, sel_registerName("UTF8String"));
+    return ((id_t (*)(id_t, SEL_t))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static const char *wa_utf8(id_t obj)
+{
+    if (obj == 0) return 0;
+    return ((const char *(*)(id_t, SEL_t))objc_msgSend)(obj, sel_registerName("UTF8String"));
+}
+
+static const char *wa_str(id_t obj)
+{
+    return wa_utf8(wa_msg0(obj, "description"));
+}
+
+static int wa_contains(const char *text, const char *needle)
+{
+    return (text != 0 && strstr(text, needle) != 0);
 }
 
 /* The gate payload is server JSON; treat it as an update gate when it talks
@@ -127,7 +168,24 @@ static int wa_payload_is_update(const char *text)
         "\xe5\x8d\x87\xe7\xba\xa7",   /* sheng ji: upgrade */
     };
     for (unsigned long i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
-        if (strstr(text, needles[i]) != 0) return 1;
+        if (wa_contains(text, needles[i])) return 1;
+    }
+    return 0;
+}
+
+/* Exact wording of the blocking gate, both locales. */
+static int wa_gate_text(const char *text)
+{
+    if (text == 0) return 0;
+
+    static const char *const needles[] = {
+        "\xe4\xb8\x8d\xe5\x86\x8d\xe6\x94\xaf\xe6\x8c\x81\xe6\x97\xa7\xe7\x89\x88 iOS",   /* 不再支持旧版 iOS */
+        "\xe6\x9b\xb4\xe6\x96\xb0\xe5\x88\xb0\xe8\xbe\x83\xe6\x96\xb0\xe7\x89\x88\xe6\x9c\xac\xe7\x9a\x84 iOS", /* 更新到较新版本的 iOS */
+        "no longer supports older versions of iOS",
+        "newer version of iOS",
+    };
+    for (unsigned long i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        if (wa_contains(text, needles[i])) return 1;
     }
     return 0;
 }
@@ -146,14 +204,51 @@ static int wa_name_is_update(const char *name)
         "UpgradeViewController",
     };
     for (unsigned long i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
-        if (strstr(name, tokens[i]) != 0) return 1;
+        if (wa_contains(name, tokens[i])) return 1;
     }
     return 0;
 }
 
+static id_t wa_key_window(void)
+{
+    id_t app = ((id_t (*)(id_t, SEL_t))objc_msgSend)((id_t)objc_getClass("UIApplication"),
+                                                    sel_registerName("sharedApplication"));
+    if (app == 0) return 0;
+
+    id_t win = wa_msg0(app, "keyWindow");
+    if (win != 0) return win;
+
+    id_t wins = wa_msg0(app, "windows");
+    if (wins == 0) return 0;
+
+    unsigned long n = ((unsigned long (*)(id_t, SEL_t))objc_msgSend)(wins, sel_registerName("count"));
+    if (n == 0) return 0;
+
+    return ((id_t (*)(id_t, SEL_t, unsigned long))objc_msgSend)(wins,
+                                                               sel_registerName("objectAtIndex:"),
+                                                               n - 1);
+}
+
+/* Last-resort net: if the gate is a modal on top of the real UI, dismiss it. */
+static void wa_dismiss_top_modal(void)
+{
+    id_t win = wa_key_window();
+    if (win == 0) return;
+
+    id_t root = wa_msg0(win, "rootViewController");
+    if (root == 0) return;
+
+    ((void (*)(id_t, SEL_t, BOOL8, id_t))objc_msgSend)(root,
+        sel_registerName("dismissViewControllerAnimated:completion:"), 0, 0);
+}
+
+/* --- hooks --------------------------------------------------------------- */
+
 static IMP_t gOrigPresent = 0;
 static IMP_t gOrigOpenURL = 0;
 static IMP_t gOrigPresentCustomBlock = 0;
+static IMP_t gOrigSetText = 0;
+static IMP_t gOrigSetRoot = 0;
 
 static void wa_hook_present(id_t self, SEL_t cmd, id_t vc, BOOL8 animated, id_t completion)
 {
@@ -167,19 +262,19 @@ static void wa_hook_present(id_t self, SEL_t cmd, id_t vc, BOOL8 animated, id_t 
     ((void (*)(id_t, SEL_t, id_t, BOOL8, id_t))gOrigPresent)(self, cmd, vc, animated, completion);
 }
 
+static void wa_hook_set_root(id_t self, SEL_t cmd, id_t vc)
+{
+    const char *name = (vc != 0) ? object_getClassName(vc) : 0;
+    wa_log("[root] setRootViewController: %s", name != 0 ? name : "(nil)");
+    ((void (*)(id_t, SEL_t, id_t))gOrigSetRoot)(self, cmd, vc);
+}
+
 static void wa_hook_open_url(id_t self, SEL_t cmd, id_t url, id_t options, id_t completion)
 {
-    const char *string = 0;
-    if (url != 0) {
-        id_t absolute = ((id_t (*)(id_t, SEL_t))objc_msgSend)(url, sel_registerName("absoluteString"));
-        if (absolute != 0) {
-            string = ((const char *(*)(id_t, SEL_t))objc_msgSend)(absolute, sel_registerName("UTF8String"));
-        }
-    }
+    const char *string = wa_utf8(wa_msg0(url, "absoluteString"));
 
-    if (string != 0 &&
-        strstr(string, "itunes.apple.com") != 0 &&
-        (strstr(string, "whatsapp") != 0 || strstr(string, "310633997") != 0)) {
+    if (wa_contains(string, "itunes.apple.com") &&
+        (wa_contains(string, "whatsapp") || wa_contains(string, "310633997"))) {
         wa_log("[block] openURL: %s", string);
         return;
     }
@@ -210,6 +305,20 @@ static void wa_hook_present_custom_block(id_t self, SEL_t cmd, id_t json, id_t v
     }
     ((void (*)(id_t, SEL_t, id_t, id_t))gOrigPresentCustomBlock)(self, cmd, json, vc);
 }
+
+/* --- text-level safety net ----------------------------------------------- */
+
+static void wa_hook_set_text(id_t self, SEL_t cmd, id_t text)
+{
+    const char *string = wa_utf8(text);
+    if (wa_gate_text(string)) {
+        wa_log("[gate] label text: %s", string);
+        wa_dismiss_top_modal();
+    }
+    ((void (*)(id_t, SEL_t, id_t))gOrigSetText)(self, cmd, text);
+}
+
+/* --- install ------------------------------------------------------------- */
 
 static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label)
 {
@@ -251,11 +360,19 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate loaded");
+    wa_log("[init] AntiWAUpdate v3 loaded");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
                (IMP_t)wa_hook_present, &gOrigPresent, "presentViewController");
+
+    wa_replace((Class_t)objc_getClass("UIWindow"),
+               "setRootViewController:",
+               (IMP_t)wa_hook_set_root, &gOrigSetRoot, "setRootViewController");
+
+    wa_replace((Class_t)objc_getClass("UILabel"),
+               "setText:",
+               (IMP_t)wa_hook_set_text, &gOrigSetText, "UILabel setText:");
 
     wa_replace((Class_t)objc_getClass("UIApplication"),
                "openURL:options:completionHandler:",

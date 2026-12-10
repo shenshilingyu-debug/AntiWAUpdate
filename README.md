@@ -26,19 +26,26 @@
 
 ## 开关与日志
 
-- 禁用：在 `/var/mobile/Documents/` 或 App 沙盒 `Documents/` 放一个空文件 `AntiWAUpdate.disabled`，重启 App 后整体不生效
-- 日志：`/var/mobile/Library/Logs/AntiWAUpdate.log`，沙盒内不可写时回落到 `Documents/AntiWAUpdate.log`
+- 禁用：在 App 容器 `Documents/` 或 `/var/mobile/Documents/` 放一个空文件 `AntiWAUpdate.disabled`，重启 App 后整体不生效
+- 日志会同时往下面四个位置写，能写哪个写哪个：
+  1. `/var/mobile/Library/Logs/AntiWAUpdate.log`（越狱/可写共享目录）
+  2. `<App 容器>/Documents/AntiWAUpdate.log`（Filza 里最常见的位置）
+  3. `<App 容器>/tmp/AntiWAUpdate.log`
+  4. `/tmp/AntiWAUpdate.log`
+- 同时会在 `<App 容器>/Documents/` 写一个 `AntiWAUpdate.loaded`。**这个文件存在，就说明 dylib 被加载过；四个日志一个都没有、`AntiWAUpdate.loaded` 也没有，就说明插件根本没进进程，是注入问题而不是 hook 问题。**
+
+App 容器路径形如 `/var/mobile/Containers/Data/Application/<一串 UUID>/`。Filza 里直接搜 `AntiWAUpdate.log` 或 `AntiWAUpdate.loaded` 最快。
 
 日志里能看到每次命中：
 
 ```
-[init] AntiWAUpdate loaded
+[init] AntiWAUpdate v3 loaded
 [hook] presentViewController installed
-[hook] version upgrade screen installed
-[block] version upgrade screen suppressed
+[hook] responseContainsVersionUpgrade installed
+[present] SomeViewController
+[block] responseContainsVersionUpgrade: -> NO
+[gate] label text: WhatsApp 不再支持旧版 iOS
 ```
-
-如果日志里只有 `[wait] WAVersionUpgradePresenter not loaded yet` 而没有任何 `[block]`，说明落点需要调整，把日志发出来。
 
 ## 构建
 
