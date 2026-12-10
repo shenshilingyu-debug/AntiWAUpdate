@@ -386,6 +386,91 @@ static void wa_hook_warn_expired(id_t self, SEL_t cmd, id_t from, id_t date)
     wa_log("[flag] showWarningIfBuildExpiredFrom: suppressed");
 }
 
+/* --- iOS version spoof --------------------------------------------------- */
+
+static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label);
+
+
+/* 对外统一报 17.0.0。字符串接口和结构体接口都覆盖，避免同一份代码里
+   两套判断互相矛盾。 */
+#define WA_SPOOF_MAJOR 17
+
+static id_t wa_spoof_string(const char *utf8)
+{
+    Class_t cls = (Class_t)objc_getClass("NSString");
+    if (cls == 0) return 0;
+
+    id_t obj = ((id_t (*)(id_t, SEL_t))objc_msgSend)((id_t)cls, sel_registerName("alloc"));
+    if (obj == 0) return 0;
+
+    return ((id_t (*)(id_t, SEL_t, const char *))objc_msgSend)(obj,
+                                                              sel_registerName("initWithUTF8String:"),
+                                                              utf8);
+}
+
+static id_t gSpoofVersion = 0;
+static id_t gSpoofVersionFull = 0;
+
+static id_t wa_spoof_version(void)
+{
+    if (gSpoofVersion == 0) gSpoofVersion = wa_spoof_string("17.0.0");
+    return gSpoofVersion;
+}
+
+static id_t wa_spoof_version_full(void)
+{
+    if (gSpoofVersionFull == 0) gSpoofVersionFull = wa_spoof_string("Version 17.0.0 (Build 21A329)");
+    return gSpoofVersionFull;
+}
+
+static IMP_t gOrigSystemVersion = 0;
+static IMP_t gOrigVersionString = 0;
+
+static id_t wa_hook_system_version(id_t self, SEL_t cmd)
+{
+    id_t spoof = wa_spoof_version();
+    if (spoof != 0) return spoof;
+    return ((id_t (*)(id_t, SEL_t))gOrigSystemVersion)(self, cmd);
+}
+
+static id_t wa_hook_operating_system_version_string(id_t self, SEL_t cmd)
+{
+    id_t spoof = wa_spoof_version_full();
+    if (spoof != 0) return spoof;
+    return ((id_t (*)(id_t, SEL_t))gOrigVersionString)(self, cmd);
+}
+
+typedef struct { long major; long minor; long patch; } wa_os_version_t;
+
+static wa_os_version_t wa_hook_operating_system_version(id_t self, SEL_t cmd)
+{
+    (void)self; (void)cmd;
+    wa_os_version_t v = { WA_SPOOF_MAJOR, 0, 0 };
+    return v;
+}
+
+static BOOL8 wa_hook_is_os_at_least(id_t self, SEL_t cmd, wa_os_version_t version)
+{
+    (void)self; (void)cmd; (void)version;
+    return 1;
+}
+
+static void wa_install_version_spoof(void)
+{
+    wa_replace((Class_t)objc_getClass("UIDevice"),
+               "systemVersion",
+               (IMP_t)wa_hook_system_version, &gOrigSystemVersion, "UIDevice systemVersion");
+
+    Class_t info = (Class_t)objc_getClass("NSProcessInfo");
+    wa_replace(info, "operatingSystemVersionString",
+               (IMP_t)wa_hook_operating_system_version_string, &gOrigVersionString,
+               "NSProcessInfo operatingSystemVersionString");
+    wa_replace(info, "operatingSystemVersion",
+               (IMP_t)wa_hook_operating_system_version, 0, "NSProcessInfo operatingSystemVersion");
+    wa_replace(info, "isOperatingSystemAtLeastVersion:",
+               (IMP_t)wa_hook_is_os_at_least, 0, "NSProcessInfo isOperatingSystemAtLeastVersion");
+}
+
 /* --- install ------------------------------------------------------------- */
 
 static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label)
@@ -482,7 +567,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v6 loaded (safe mode)");
+    wa_log("[init] AntiWAUpdate v7 loaded (spoof 17.0.0)");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
@@ -501,6 +586,7 @@ static void antiwa_init(void)
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
     wa_hook_update_gate();
+    wa_install_version_spoof();
 
     /* v5 的过期状态 hook 会绕过 iOS 版本门槛，实测导致闪退：那个门槛存在的
        原因就是这版 App 在该 iOS 上跑不起来。这里默认关闭，保留代码备查。
