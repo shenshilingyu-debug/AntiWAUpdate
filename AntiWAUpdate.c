@@ -40,7 +40,8 @@ extern char *strstr(const char *haystack, const char *needle);
 #define WA_O_CREAT 0x0200
 #define WA_F_OK 0
 
-#define WA_MSG(type, obj, name) ((type (*)(id_t, SEL_t))objc_msgSend)((obj), sel_registerName(name))
+#define WA_MSG0(type, obj, name) ((type (*)(id_t, SEL_t))objc_msgSend)((obj), sel_registerName(name))
+#define WA_MSG1(type, obj, name, arg1) ((type (*)(id_t, SEL_t, id_t))objc_msgSend)((obj), sel_registerName(name), (id_t)(arg1))
 
 static int gLogFd = -1;
 
@@ -136,7 +137,7 @@ static void wa_hook_present(id_t self, SEL_t cmd, id_t vc, BOOL8 animated, id_t 
 static void wa_hook_add_subview(id_t self, SEL_t cmd, id_t view)
 {
     if (view != 0 && wa_name_is_update(object_getClassName(view))) {
-        WA_MSG(void, view, "setHidden:", 1);
+        ((void (*)(id_t, SEL_t, BOOL8))objc_msgSend)(view, sel_registerName("setHidden:"), (BOOL8)1);
         wa_log("[block] addSubview: %s", object_getClassName(view));
     }
     ((void (*)(id_t, SEL_t, id_t))gOrigAddSubview)(self, cmd, view);
@@ -145,7 +146,7 @@ static void wa_hook_add_subview(id_t self, SEL_t cmd, id_t view)
 static void wa_hook_insert_below(id_t self, SEL_t cmd, id_t view, id_t sibling)
 {
     if (view != 0 && wa_name_is_update(object_getClassName(view))) {
-        WA_MSG(void, view, "setHidden:", 1);
+        ((void (*)(id_t, SEL_t, BOOL8))objc_msgSend)(view, sel_registerName("setHidden:"), (BOOL8)1);
         wa_log("[block] insertSubview:belowSubview: %s", object_getClassName(view));
     }
     ((void (*)(id_t, SEL_t, id_t, id_t))gOrigInsertBelow)(self, cmd, view, sibling);
@@ -155,8 +156,8 @@ static void wa_hook_open_url(id_t self, SEL_t cmd, id_t url, id_t options, id_t 
 {
     const char *string = 0;
     if (url != 0) {
-        id_t absolute = WA_MSG(id_t, url, "absoluteString");
-        if (absolute != 0) string = WA_MSG(const char *, absolute, "UTF8String");
+        id_t absolute = WA_MSG0(id_t, url, "absoluteString");
+        if (absolute != 0) string = WA_MSG0(const char *, absolute, "UTF8String");
     }
 
     if (string != 0 &&
@@ -194,7 +195,7 @@ static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_
 
 static void wa_hook_version_upgrade(void)
 {
-    Class_t cls = objc_getClass("WAVersionUpgradePresenter");
+    Class_t cls = (Class_t)objc_getClass("WAVersionUpgradePresenter");
     if (cls == 0) {
         wa_log("[wait] WAVersionUpgradePresenter not loaded yet");
         return;
@@ -211,17 +212,17 @@ static void antiwa_init(void)
 
     wa_log("[init] AntiWAUpdate loaded");
 
-    wa_replace(objc_getClass("UIViewController"),
+    wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
                (IMP_t)wa_hook_present, &gOrigPresent, "presentViewController");
 
-    Class_t viewClass = objc_getClass("UIView");
+    Class_t viewClass = (Class_t)objc_getClass("UIView");
     wa_replace(viewClass, "addSubview:",
                (IMP_t)wa_hook_add_subview, &gOrigAddSubview, "addSubview");
     wa_replace(viewClass, "insertSubview:belowSubview:",
                (IMP_t)wa_hook_insert_below, &gOrigInsertBelow, "insertSubview:belowSubview");
 
-    wa_replace(objc_getClass("UIApplication"),
+    wa_replace((Class_t)objc_getClass("UIApplication"),
                "openURL:options:completionHandler:",
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
