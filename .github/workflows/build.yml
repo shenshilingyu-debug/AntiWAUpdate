@@ -39,8 +39,9 @@ jobs:
       - name: Compile
         run: |
           set -euo pipefail
-          clang -target arm64-apple-ios15.1 -O2 -Wall -ffreestanding -nostdlibinc \
+          clang -target arm64-apple-ios15.1 -O2 -Wall -ffreestanding -nostdlibinc -nostdlib \
             -dynamiclib -fuse-ld=lld -Wl,-undefined,dynamic_lookup \
+            -Wl,-platform_version,ios,15.1,15.1 \
             -Wl,-install_name,@executable_path/AntiWAUpdate.dylib \
             -o AntiWAUpdate.dylib AntiWAUpdate.c
           file AntiWAUpdate.dylib
