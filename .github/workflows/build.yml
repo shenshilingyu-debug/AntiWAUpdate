@@ -33,7 +33,7 @@ jobs:
       - name: Install clang and lld
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld
+          sudo apt-get install -y -qq clang lld ldid || sudo apt-get install -y -qq clang lld
           clang --version
           ld.lld --version
       - name: Compile
@@ -44,6 +44,11 @@ jobs:
             -Wl,-platform_version,ios,15.1,15.1 \
             -Wl,-install_name,@executable_path/AntiWAUpdate.dylib \
             -o AntiWAUpdate.dylib AntiWAUpdate.c
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S AntiWAUpdate.dylib && echo "ad-hoc signed"
+          else
+            echo "ldid not available, leaving unsigned"
+          fi
           file AntiWAUpdate.dylib
           ls -lh AntiWAUpdate.dylib
       - uses: actions/upload-artifact@v4
