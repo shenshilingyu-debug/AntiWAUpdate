@@ -210,6 +210,33 @@ static int wa_name_is_update(const char *name)
     return 0;
 }
 
+/* Same gate can be re-presented in a loop; log the first few only. */
+static int wa_should_log_repeat(const char *tag)
+{
+    static char seen[16][96];
+    static int counts[16];
+    static int used = 0;
+
+    if (tag == 0) return 1;
+    for (int i = 0; i < used; i++) {
+        const char *a = seen[i];
+        const char *b = tag;
+        while (*a != 0 && *a == *b) { a++; b++; }
+        if (*a == 0 && *b == 0) {
+            counts[i]++;
+            return counts[i] <= 5;
+        }
+    }
+    if (used < 16) {
+        int n = 0;
+        while (tag[n] != 0 && n < 95) { seen[used][n] = tag[n]; n++; }
+        seen[used][n] = 0;
+        counts[used] = 1;
+        used++;
+    }
+    return 1;
+}
+
 static id_t wa_key_window(void)
 {
     id_t app = ((id_t (*)(id_t, SEL_t))objc_msgSend)((id_t)objc_getClass("UIApplication"),
@@ -257,16 +284,27 @@ static void wa_hook_present(id_t self, SEL_t cmd, id_t vc, BOOL8 animated, id_t 
     if (name != 0) wa_log("[present] %s", name);
 
     if (name != 0 && wa_name_is_update(name)) {
-        wa_log("[block] presentViewController: %s", name);
+        if (wa_should_log_repeat(name)) wa_log("[block] presentViewController: %s", name);
         return;
     }
     ((void (*)(id_t, SEL_t, id_t, BOOL8, id_t))gOrigPresent)(self, cmd, vc, animated, completion);
 }
 
+static int gSawRealRoot = 0;
+
 static void wa_hook_set_root(id_t self, SEL_t cmd, id_t vc)
 {
     const char *name = (vc != 0) ? object_getClassName(vc) : 0;
     wa_log("[root] setRootViewController: %s", name != 0 ? name : "(nil)");
+
+    /* If the gate tries to become the window root, keep the previous UI.
+       Only allowed when nothing real was set before, to avoid a black screen. */
+    if (name != 0 && wa_name_is_update(name) && gSawRealRoot) {
+        wa_log("[block] setRootViewController: %s", name);
+        return;
+    }
+
+    if (name != 0 && !wa_name_is_update(name)) gSawRealRoot = 1;
     ((void (*)(id_t, SEL_t, id_t))gOrigSetRoot)(self, cmd, vc);
 }
 
@@ -361,7 +399,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v4 loaded");
+    wa_log("[init] AntiWAUpdate v5 loaded");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
