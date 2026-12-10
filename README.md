@@ -39,4 +39,9 @@
 
 ## 构建
 
-GitHub Actions，`macos-15` runner，clang 直编 arm64 dylib，`ldid -S` 签名。
+源码是无 SDK 依赖的 freestanding 实现（只用公开 ObjC runtime 与手写 libc 声明），因此两条流水线都能出同样的产物：
+
+- `macOS arm64`：`macos-15` runner，clang 直编（该 runner 目前长期排队，可能很久不出包）
+- `Linux cross-compile (Mach-O)`：`ubuntu-latest` + clang/lld 直接交叉编译出 arm64 Mach-O dylib，秒级出包，日常用这条
+
+产物 install_name 为 `@executable_path/AntiWAUpdate.dylib`，未做 ldid 签名（TrollFools 等注入器在注入时会整体重签，无需预签）。
