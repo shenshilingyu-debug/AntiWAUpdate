@@ -9,7 +9,8 @@
 - `-responseContainsVersionUpgrade:` → 直接返回 `NO`，调用方认为这次响应里没有版本升级要求
 - `-presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:` → 空实现，不弹「请更新 / iOS 版本过低」页
 - `-presentCustomBlockScreenWithJsonResult:fromViewController:` → 只有 JSON 里出现 update / upgrade / version / iOS / 更新 / 版本 / 升级 这类字眼时才拦，避免把正常的账号封禁提示也吞掉
-- 兜底：`presentViewController:animated:completion:` 里类名带 `VersionUpgrade` / `UpdateRequired` / `ForceUpdate` / `UpgradeScreen` 的控制器不呈现
+- 兜底：`presentViewController:animated:completion:` 里类名带 `ExpiredBuild` / `VersionUpgrade` / `UpdateRequired` / `ForceUpdate` / `UpgradeScreen` 的控制器不呈现
+  - `WAExpiredBuildViewController`（Swift 类，模块 `WAExpiredBuildScreenMain`）就是那个「不再支持旧版 iOS」的拦截页，按类名直接不放行
 - 兜底：指向 `itunes.apple.com` 且与 WhatsApp 相关的 `openURL:` 直接丢弃
 
 只使用公开 Objective-C runtime，不依赖 CydiaSubstrate / libhooker，可用 TrollFools 之类工具注入。

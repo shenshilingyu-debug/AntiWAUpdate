@@ -197,6 +197,7 @@ static int wa_name_is_update(const char *name)
     if (name == 0) return 0;
 
     static const char *const tokens[] = {
+        "ExpiredBuild",          /* WAExpiredBuildViewController: the real gate */
         "VersionUpgrade",
         "UpdateRequired",
         "ForceUpdate",
@@ -360,7 +361,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v3 loaded");
+    wa_log("[init] AntiWAUpdate v4 loaded");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
