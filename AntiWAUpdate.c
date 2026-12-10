@@ -482,7 +482,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v5 loaded");
+    wa_log("[init] AntiWAUpdate v6 loaded (safe mode)");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
@@ -501,7 +501,11 @@ static void antiwa_init(void)
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
     wa_hook_update_gate();
-    wa_hook_expired_state();
+
+    /* v5 的过期状态 hook 会绕过 iOS 版本门槛，实测导致闪退：那个门槛存在的
+       原因就是这版 App 在该 iOS 上跑不起来。这里默认关闭，保留代码备查。
+       需要复测时把下面这行注释打开。 */
+    /* wa_hook_expired_state(); */
 
     wa_log("[init] done");
 }
