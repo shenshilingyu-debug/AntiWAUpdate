@@ -1,10 +1,17 @@
 //
 //  AntiWAUpdate.c
-//  Suppress WhatsApp's "please update" screen and its App Store jump.
+//  Suppress WhatsApp's "please update" gate screen and the App Store jump.
 //
 //  Freestanding Objective-C runtime code: no Foundation / UIKit / SDK headers,
-//  so it builds both on macOS (Xcode SDK) and on any host with clang + Mach-O
-//  lld. Only the public Objective-C runtime is used, so no CydiaSubstrate.
+//  so it builds on macOS and cross-builds to a Mach-O dylib on Linux too.
+//  Only the public Objective-C runtime is used, so no CydiaSubstrate needed.
+//
+//  Target class (verified against WhatsApp 26.38.74 arm64):
+//    WACustomBlockMessagePresenter
+//      - responseContainsVersionUpgrade:
+//      - presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:
+//      - responseContainsCustomBlockMessage:
+//      - presentCustomBlockScreenWithJsonResult:fromViewController:
 //
 
 typedef signed char BOOL8;
@@ -26,7 +33,6 @@ extern id_t objc_msgSend(id_t self, SEL_t op, ...);
 /* libc, declared by hand: no host headers are used at compile time. */
 extern int open(const char *path, int oflag, ...);
 extern long write(int fd, const void *buf, unsigned long nbyte);
-extern int close(int fd);
 extern int access(const char *path, int mode);
 extern char *getenv(const char *name);
 extern int snprintf(char *str, unsigned long size, const char *format, ...);
@@ -39,9 +45,6 @@ extern char *strstr(const char *haystack, const char *needle);
 #define WA_O_APPEND 0x0008
 #define WA_O_CREAT 0x0200
 #define WA_F_OK 0
-
-#define WA_MSG0(type, obj, name) ((type (*)(id_t, SEL_t))objc_msgSend)((obj), sel_registerName(name))
-#define WA_MSG1(type, obj, name, arg1) ((type (*)(id_t, SEL_t, id_t))objc_msgSend)((obj), sel_registerName(name), (id_t)(arg1))
 
 static int gLogFd = -1;
 
@@ -66,7 +69,7 @@ static void wa_log(const char *fmt, ...)
     wa_log_open();
     if (gLogFd < 0) return;
 
-    char line[1200];
+    char line[1400];
     int n = snprintf(line, sizeof(line), "[%ld] ", time((long *)0));
 
     __builtin_va_list ap;
@@ -101,6 +104,34 @@ static int wa_disabled(void)
     return cached;
 }
 
+static const char *wa_str(id_t obj)
+{
+    if (obj == 0) return 0;
+    id_t ns = ((id_t (*)(id_t, SEL_t))objc_msgSend)(obj, sel_registerName("description"));
+    if (ns == 0) return 0;
+    return ((const char *(*)(id_t, SEL_t))objc_msgSend)(ns, sel_registerName("UTF8String"));
+}
+
+/* The gate payload is server JSON; treat it as an update gate when it talks
+   about the OS version / app version / updating. */
+static int wa_payload_is_update(const char *text)
+{
+    if (text == 0) return 0;
+
+    static const char *const needles[] = {
+        "iOS", "IOS", "ios_version", "iOSVersion",
+        "update", "Update", "UPDATE",
+        "upgrade", "Upgrade", "UPGRADE",
+        "\xe6\x9b\xb4\xe6\x96\xb0",   /* geng xin: update */
+        "\xe7\x89\x88\xe6\x9c\xac",   /* ban ben: version  */
+        "\xe5\x8d\x87\xe7\xba\xa7",   /* sheng ji: upgrade */
+    };
+    for (unsigned long i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        if (strstr(text, needles[i]) != 0) return 1;
+    }
+    return 0;
+}
+
 /* Narrow on purpose: WhatsApp carries hundreds of unrelated "...Update..."
    classes, so only version-gate related names count as an update UI. */
 static int wa_name_is_update(const char *name)
@@ -121,43 +152,29 @@ static int wa_name_is_update(const char *name)
 }
 
 static IMP_t gOrigPresent = 0;
-static IMP_t gOrigAddSubview = 0;
-static IMP_t gOrigInsertBelow = 0;
 static IMP_t gOrigOpenURL = 0;
+static IMP_t gOrigPresentCustomBlock = 0;
 
 static void wa_hook_present(id_t self, SEL_t cmd, id_t vc, BOOL8 animated, id_t completion)
 {
-    if (vc != 0 && wa_name_is_update(object_getClassName(vc))) {
-        wa_log("[block] presentViewController: %s", object_getClassName(vc));
+    const char *name = (vc != 0) ? object_getClassName(vc) : 0;
+    if (name != 0) wa_log("[present] %s", name);
+
+    if (name != 0 && wa_name_is_update(name)) {
+        wa_log("[block] presentViewController: %s", name);
         return;
     }
     ((void (*)(id_t, SEL_t, id_t, BOOL8, id_t))gOrigPresent)(self, cmd, vc, animated, completion);
-}
-
-static void wa_hook_add_subview(id_t self, SEL_t cmd, id_t view)
-{
-    if (view != 0 && wa_name_is_update(object_getClassName(view))) {
-        ((void (*)(id_t, SEL_t, BOOL8))objc_msgSend)(view, sel_registerName("setHidden:"), (BOOL8)1);
-        wa_log("[block] addSubview: %s", object_getClassName(view));
-    }
-    ((void (*)(id_t, SEL_t, id_t))gOrigAddSubview)(self, cmd, view);
-}
-
-static void wa_hook_insert_below(id_t self, SEL_t cmd, id_t view, id_t sibling)
-{
-    if (view != 0 && wa_name_is_update(object_getClassName(view))) {
-        ((void (*)(id_t, SEL_t, BOOL8))objc_msgSend)(view, sel_registerName("setHidden:"), (BOOL8)1);
-        wa_log("[block] insertSubview:belowSubview: %s", object_getClassName(view));
-    }
-    ((void (*)(id_t, SEL_t, id_t, id_t))gOrigInsertBelow)(self, cmd, view, sibling);
 }
 
 static void wa_hook_open_url(id_t self, SEL_t cmd, id_t url, id_t options, id_t completion)
 {
     const char *string = 0;
     if (url != 0) {
-        id_t absolute = WA_MSG0(id_t, url, "absoluteString");
-        if (absolute != 0) string = WA_MSG0(const char *, absolute, "UTF8String");
+        id_t absolute = ((id_t (*)(id_t, SEL_t))objc_msgSend)(url, sel_registerName("absoluteString"));
+        if (absolute != 0) {
+            string = ((const char *(*)(id_t, SEL_t))objc_msgSend)(absolute, sel_registerName("UTF8String"));
+        }
     }
 
     if (string != 0 &&
@@ -169,11 +186,29 @@ static void wa_hook_open_url(id_t self, SEL_t cmd, id_t url, id_t options, id_t 
     ((void (*)(id_t, SEL_t, id_t, id_t, id_t))gOrigOpenURL)(self, cmd, url, options, completion);
 }
 
-/* Primary target: the presenter that shows the "you must update" screen. */
-static void wa_noop_upgrade_screen(id_t self, SEL_t cmd, id_t json, id_t vc, id_t userContext)
+/* --- WACustomBlockMessagePresenter hooks --------------------------------- */
+
+static BOOL8 wa_hook_response_contains_upgrade(id_t self, SEL_t cmd, id_t response)
 {
-    (void)self; (void)cmd; (void)json; (void)vc; (void)userContext;
-    wa_log("[block] version upgrade screen suppressed");
+    (void)self; (void)cmd; (void)response;
+    wa_log("[block] responseContainsVersionUpgrade: -> NO");
+    return 0;
+}
+
+static void wa_hook_present_upgrade(id_t self, SEL_t cmd, id_t json, id_t vc, id_t userContext)
+{
+    (void)self; (void)cmd; (void)vc; (void)userContext;
+    wa_log("[block] version upgrade screen suppressed: %s", wa_str(json));
+}
+
+static void wa_hook_present_custom_block(id_t self, SEL_t cmd, id_t json, id_t vc)
+{
+    const char *text = wa_str(json);
+    if (wa_payload_is_update(text)) {
+        wa_log("[block] custom block (update) suppressed: %s", text);
+        return;
+    }
+    ((void (*)(id_t, SEL_t, id_t, id_t))gOrigPresentCustomBlock)(self, cmd, json, vc);
 }
 
 static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label)
@@ -193,16 +228,22 @@ static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_
     wa_log("[hook] %s installed", label);
 }
 
-static void wa_hook_version_upgrade(void)
+static void wa_hook_update_gate(void)
 {
-    Class_t cls = (Class_t)objc_getClass("WAVersionUpgradePresenter");
+    Class_t cls = (Class_t)objc_getClass("WACustomBlockMessagePresenter");
     if (cls == 0) {
-        wa_log("[wait] WAVersionUpgradePresenter not loaded yet");
+        wa_log("[skip] WACustomBlockMessagePresenter not found");
         return;
     }
-    wa_replace(cls,
-               "presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:",
-               (IMP_t)wa_noop_upgrade_screen, 0, "version upgrade screen");
+
+    wa_replace(cls, "responseContainsVersionUpgrade:",
+               (IMP_t)wa_hook_response_contains_upgrade, 0, "responseContainsVersionUpgrade");
+
+    wa_replace(cls, "presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:",
+               (IMP_t)wa_hook_present_upgrade, 0, "presentVersionUpgradeScreen");
+
+    wa_replace(cls, "presentCustomBlockScreenWithJsonResult:fromViewController:",
+               (IMP_t)wa_hook_present_custom_block, &gOrigPresentCustomBlock, "presentCustomBlockScreen");
 }
 
 __attribute__((constructor))
@@ -216,17 +257,11 @@ static void antiwa_init(void)
                "presentViewController:animated:completion:",
                (IMP_t)wa_hook_present, &gOrigPresent, "presentViewController");
 
-    Class_t viewClass = (Class_t)objc_getClass("UIView");
-    wa_replace(viewClass, "addSubview:",
-               (IMP_t)wa_hook_add_subview, &gOrigAddSubview, "addSubview");
-    wa_replace(viewClass, "insertSubview:belowSubview:",
-               (IMP_t)wa_hook_insert_below, &gOrigInsertBelow, "insertSubview:belowSubview");
-
     wa_replace((Class_t)objc_getClass("UIApplication"),
                "openURL:options:completionHandler:",
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
-    wa_hook_version_upgrade();
+    wa_hook_update_gate();
 
     wa_log("[init] done");
 }
