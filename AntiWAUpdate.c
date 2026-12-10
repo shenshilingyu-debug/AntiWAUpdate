@@ -28,6 +28,11 @@ extern Method_t class_getInstanceMethod(Class_t cls, SEL_t sel);
 extern IMP_t method_getImplementation(Method_t method);
 extern IMP_t method_setImplementation(Method_t method, IMP_t imp);
 extern const char *object_getClassName(id_t obj);
+extern const char *class_getName(Class_t cls);
+extern Class_t class_getSuperclass(Class_t cls);
+extern int objc_getClassList(Class_t *buffer, int maxCount);
+extern void *malloc(unsigned long size);
+extern void free(void *ptr);
 extern id_t objc_msgSend(id_t self, SEL_t op, ...);
 
 /* libc, declared by hand: no host headers are used at compile time. */
@@ -357,6 +362,30 @@ static void wa_hook_set_text(id_t self, SEL_t cmd, id_t text)
     ((void (*)(id_t, SEL_t, id_t))gOrigSetText)(self, cmd, text);
 }
 
+/* --- expired-build state hooks ------------------------------------------- */
+
+static BOOL8 gSawExpiredFlag = 0;
+
+static BOOL8 wa_hook_is_build_expired(id_t self, SEL_t cmd)
+{
+    (void)self; (void)cmd;
+    gSawExpiredFlag = 1;
+    wa_log("[flag] isBuildExpired -> NO");
+    return 0;
+}
+
+static void wa_hook_set_build_expired(id_t self, SEL_t cmd, BOOL8 value)
+{
+    (void)self; (void)cmd; (void)value;
+    wa_log("[flag] setBuildExpiredByServer: ignored");
+}
+
+static void wa_hook_warn_expired(id_t self, SEL_t cmd, id_t from, id_t date)
+{
+    (void)self; (void)cmd; (void)from; (void)date;
+    wa_log("[flag] showWarningIfBuildExpiredFrom: suppressed");
+}
+
 /* --- install ------------------------------------------------------------- */
 
 static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label)
@@ -374,6 +403,60 @@ static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_
     method_setImplementation(method, replacement);
     if (original != 0) *original = previous;
     wa_log("[hook] %s installed", label);
+}
+
+/* Hook a selector on every class that implements it, including Swift classes
+   that are only realized later; returns how many classes were patched. */
+static int wa_hook_selector_everywhere(const char *selName, IMP_t replacement, const char *label)
+{
+    int count = objc_getClassList(0, 0);
+    if (count <= 0) return 0;
+
+    Class_t *list = (Class_t *)malloc((unsigned long)count * sizeof(Class_t));
+    if (list == 0) return 0;
+
+    count = objc_getClassList(list, count);
+    SEL_t sel = sel_registerName(selName);
+    int hits = 0;
+
+    for (int i = 0; i < count; i++) {
+        Class_t cls = list[i];
+        Method_t method = class_getInstanceMethod(cls, sel);
+        if (method == 0) continue;
+
+        IMP_t current = method_getImplementation(method);
+        if (current == replacement) continue;
+
+        Class_t super = class_getSuperclass(cls);
+        if (super != 0) {
+            Method_t inherited = class_getInstanceMethod(super, sel);
+            if (inherited != 0 && method_getImplementation(inherited) == current) continue;
+        }
+
+        method_setImplementation(method, replacement);
+        wa_log("[hook] %s on %s", label, class_getName(cls));
+        hits++;
+    }
+
+    free(list);
+    return hits;
+}
+
+static void wa_hook_expired_state(void)
+{
+    int flags = wa_hook_selector_everywhere("isBuildExpired",
+                                            (IMP_t)wa_hook_is_build_expired, "isBuildExpired");
+    int setters = wa_hook_selector_everywhere("setBuildExpiredByServer:",
+                                              (IMP_t)wa_hook_set_build_expired, "setBuildExpiredByServer");
+
+    int warn2 = wa_hook_selector_everywhere("showWarningIfBuildExpiredFrom:appExpirationDate:",
+                                            (IMP_t)wa_hook_warn_expired, "showWarningIfBuildExpired");
+    int warn1 = wa_hook_selector_everywhere("showWarningIfBuildExpiredFrom:",
+                                            (IMP_t)wa_hook_warn_expired, "showWarningIfBuildExpired(d)");
+
+    if (flags + setters + warn1 + warn2 == 0) {
+        wa_log("[skip] no class implements the expired-build selectors yet");
+    }
 }
 
 static void wa_hook_update_gate(void)
@@ -418,6 +501,7 @@ static void antiwa_init(void)
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
     wa_hook_update_gate();
+    wa_hook_expired_state();
 
     wa_log("[init] done");
 }
