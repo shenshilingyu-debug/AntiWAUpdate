@@ -311,7 +311,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v9 loaded");
+    wa_log("[init] AntiWAUpdate v10 loaded (UI only)");
 
     /* UI level first: known safe, and enough to keep the gate off screen. */
     wa_replace((Class_t)objc_getClass("UIViewController"),
@@ -324,22 +324,14 @@ static void antiwa_init(void)
                "openURL:options:completionHandler:",
                (IMP_t)wa_hook_open_url, &gOrigOpenURL, "openURL:options:");
 
-    /* State level: only on WhatsApp's own classes. */
-    if (wa_state_hooks_off()) {
-        wa_log("[state] skipped by AntiWAUpdate.noflag");
-        wa_log("[init] done");
-        return;
-    }
-
-    int a = wa_replace_scoped("appExpirationDate", (IMP_t)wa_hook_expiration_date, "appExpirationDate");
-    int b = wa_replace_scoped("isBuildExpired", (IMP_t)wa_hook_is_build_expired, "isBuildExpired");
-    int c = wa_replace_scoped("setBuildExpiredByServer:", (IMP_t)wa_hook_set_build_expired, "setBuildExpiredByServer");
-    int d = wa_replace_scoped("showWarningIfBuildExpiredFrom:appExpirationDate:",
-                              (IMP_t)wa_hook_warn_expired, "showWarningIfBuildExpired");
-
-    if (a + b + c + d == 0) {
-        wa_log("[state] no WA class exposed the expiry selectors");
-    }
+    /* State level is disabled on purpose.
+       Reality check after several device tests: patching the expiry getters
+       either crashes inside the runtime scan (objc_getClassList on a
+       freestanding build is not reliable) or, when it does take effect, the
+       app proceeds into code paths that do not exist on iOS < 15.5 and dies
+       anyway. The gate reflects a real incompatibility, so we only hide the
+       screen and leave the rest untouched. */
+    wa_log("[state] disabled (UI-level only)");
 
     wa_log("[init] done");
 }
