@@ -1,0 +1,42 @@
+# AntiWAUpdate
+
+屏蔽 WhatsApp iOS 的版本更新提示与 App Store 跳转。
+
+## 它做什么
+
+- 拦截 `WAVersionUpgradePresenter` 的 `presentVersionUpgradeScreenWithJsonResult:fromViewController:userContext:`，不弹"请更新"页面
+- 兜底拦截 `presentViewController:animated:completion:`，类名含 `VersionUpgrade` / `UpdateRequired` / `ForceUpdate` / `UpgradeScreen` 的视图控制器不呈现
+- 兜底隐藏 `addSubview:` / `insertSubview:belowSubview:` 入树的更新界面
+- 丢弃指向 `itunes.apple.com` 且与 WhatsApp 相关的 `openURL:` 请求
+
+只使用公开 Objective-C runtime，不依赖 CydiaSubstrate / libhooker，可用 TrollFools 之类工具注入。
+
+## 它不做什么
+
+不修改版本号，不绕过服务端版本门槛。如果服务端已判定该版本不再支持并限制收发消息，本插件只能阻止提示，不能让消息恢复。
+
+## 安装
+
+1. 取 workflow 产出的 `AntiWAUpdate.dylib`
+2. 用 TrollFools 等注入器注入 `net.whatsapp.WhatsApp`
+3. 重启 App
+
+## 开关与日志
+
+- 禁用：在 `/var/mobile/Documents/` 或 App 沙盒 `Documents/` 放一个空文件 `AntiWAUpdate.disabled`，重启 App 后整体不生效
+- 日志：`/var/mobile/Library/Logs/AntiWAUpdate.log`，沙盒内不可写时回落到 `Documents/AntiWAUpdate.log`
+
+日志里能看到每次命中：
+
+```
+[init] AntiWAUpdate loaded
+[hook] presentViewController installed
+[hook] version upgrade screen installed
+[block] version upgrade screen suppressed
+```
+
+如果日志里只有 `[wait] WAVersionUpgradePresenter not loaded yet` 而没有任何 `[block]`，说明落点需要调整，把日志发出来。
+
+## 构建
+
+GitHub Actions，`macos-15` runner，clang 直编 arm64 dylib，`ldid -S` 签名。

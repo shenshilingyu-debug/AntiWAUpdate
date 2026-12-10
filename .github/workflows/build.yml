@@ -1,0 +1,55 @@
+name: Build dylib
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    name: Compile AntiWAUpdate.dylib
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          clang -target arm64-apple-ios15.1 \
+            -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall \
+            -dynamiclib \
+            -framework Foundation -framework UIKit \
+            -install_name @executable_path/AntiWAUpdate.dylib \
+            -o AntiWAUpdate.dylib AntiWAUpdate.m
+
+      - name: Sign
+        run: |
+          set -euo pipefail
+          brew install ldid >/dev/null 2>&1 || true
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S AntiWAUpdate.dylib
+            echo "signed with ldid"
+          else
+            codesign --force -s - AntiWAUpdate.dylib
+            echo "signed ad-hoc"
+          fi
+
+      - name: Inspect
+        run: |
+          ls -lh AntiWAUpdate.dylib
+          file AntiWAUpdate.dylib
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntiWAUpdate
+          path: AntiWAUpdate.dylib
