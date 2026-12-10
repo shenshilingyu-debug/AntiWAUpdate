@@ -304,6 +304,111 @@ static void wa_hook_warn_expired(id_t self, SEL_t cmd, id_t from, id_t date)
     wa_log("[state] showWarningIfBuildExpired suppressed");
 }
 
+/* --- sysctl level: what WhatsApp actually reads ------------------------- */
+
+/* Verified in the binary: WhatsApp reads the OS version through
+   ReadStringSysctlByName("kern.osversion") / sysctlbyname, not UIDevice,
+   which is why swizzling UIDevice changed nothing.
+   Interposing the C symbol catches every caller regardless of language. */
+
+extern void *dlsym(void *handle, const char *symbol);
+extern int sysctlbyname(const char *name, void *oldp, unsigned long *oldlenp,
+                        void *newp, unsigned long newlen);
+extern int sysctl(int *name, unsigned int namelen, void *oldp, unsigned long *oldlenp,
+                  void *newp, unsigned long newlen);
+
+#define WA_RTLD_NEXT ((void *)-1)
+
+static unsigned long wa_slen(const char *s)
+{
+    unsigned long n = 0;
+    if (s == 0) return 0;
+    while (s[n] != 0) n++;
+    return n;
+}
+
+static int wa_scmp(const char *a, const char *b)
+{
+    while (*a != 0 && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void wa_copy_out(const char *value, void *oldp, unsigned long *oldlenp)
+{
+    if (oldp == 0 || oldlenp == 0) { if (oldlenp) *oldlenp = 0; return; }
+
+    unsigned long need = wa_slen(value) + 1;
+    if (*oldlenp < need) { *oldlenp = need; return; }
+
+    char *dst = (char *)oldp;
+    for (unsigned long i = 0; i < need; i++) dst[i] = value[i];
+    *oldlenp = need;
+}
+
+/* Values we claim: iOS 17.0 (build 21A329). */
+#define WA_SPOOF_PRODUCT_VERSION "17.0"
+#define WA_SPOOF_OS_VERSION      "21A329"
+
+static int gSysctlLogs = 0;
+
+static int wa_sysctlbyname(const char *name, void *oldp, unsigned long *oldlenp,
+                           void *newp, unsigned long newlen)
+{
+    static int (*real)(const char *, void *, unsigned long *, void *, unsigned long) = 0;
+    if (real == 0) real = (int (*)(const char *, void *, unsigned long *, void *, unsigned long))
+                          dlsym(WA_RTLD_NEXT, "sysctlbyname");
+
+    if (name != 0 && gSysctlLogs < 40) {
+        gSysctlLogs++;
+        wa_log("[sysctl] %s", name);
+    }
+
+    if (name != 0) {
+        if (wa_scmp(name, "kern.osproductversion") == 0) {
+            wa_copy_out(WA_SPOOF_PRODUCT_VERSION, oldp, oldlenp);
+            return 0;
+        }
+        if (wa_scmp(name, "kern.osversion") == 0) {
+            wa_copy_out(WA_SPOOF_OS_VERSION, oldp, oldlenp);
+            return 0;
+        }
+    }
+
+    if (real == 0) return -1;
+    return real(name, oldp, oldlenp, newp, newlen);
+}
+
+/* CTL_KERN == 1, KERN_OSVERSION == 65, KERN_OSRELEASE == 2 */
+static int wa_sysctl(int *name, unsigned int namelen, void *oldp, unsigned long *oldlenp,
+                     void *newp, unsigned long newlen)
+{
+    static int (*real)(int *, unsigned int, void *, unsigned long *, void *, unsigned long) = 0;
+    if (real == 0) real = (int (*)(int *, unsigned int, void *, unsigned long *, void *, unsigned long))
+                          dlsym(WA_RTLD_NEXT, "sysctl");
+
+    if (name != 0 && namelen >= 2 && name[0] == 1) {
+        if (name[1] == 65) {   /* KERN_OSVERSION */
+            wa_copy_out(WA_SPOOF_OS_VERSION, oldp, oldlenp);
+            return 0;
+        }
+        if (name[1] == 2) {    /* KERN_OSRELEASE */
+            wa_copy_out("23.0.0", oldp, oldlenp);
+            return 0;
+        }
+    }
+
+    if (real == 0) return -1;
+    return real(name, namelen, oldp, oldlenp, newp, newlen);
+}
+
+struct wa_interpose_entry { const void *replacement; const void *replacee; };
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct wa_interpose_entry wa_interposers[] = {
+    { (const void *)wa_sysctlbyname, (const void *)sysctlbyname },
+    { (const void *)wa_sysctl,       (const void *)sysctl },
+};
+
 /* --- install ------------------------------------------------------------- */
 
 __attribute__((constructor))
@@ -311,7 +416,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v10 loaded (UI only)");
+    wa_log("[init] AntiWAUpdate v11 loaded (sysctl spoof)");
 
     /* UI level first: known safe, and enough to keep the gate off screen. */
     wa_replace((Class_t)objc_getClass("UIViewController"),
@@ -331,7 +436,7 @@ static void antiwa_init(void)
        app proceeds into code paths that do not exist on iOS < 15.5 and dies
        anyway. The gate reflects a real incompatibility, so we only hide the
        screen and leave the rest untouched. */
-    wa_log("[state] disabled (UI-level only)");
+    wa_log("[state] ui-only, sysctl interposed");
 
     wa_log("[init] done");
 }
