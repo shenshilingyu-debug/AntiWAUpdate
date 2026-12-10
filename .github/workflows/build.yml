@@ -7,49 +7,45 @@ on:
       - 'v*'
 
 jobs:
-  build:
-    name: Compile AntiWAUpdate.dylib
+  build-macos:
+    name: macOS arm64
     runs-on: macos-15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Show toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
+      - uses: actions/checkout@v4
       - name: Compile
         run: |
           set -euo pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          clang -target arm64-apple-ios15.1 \
-            -isysroot "$SDK" \
-            -fobjc-arc -O2 -Wall \
-            -dynamiclib \
-            -framework Foundation -framework UIKit \
-            -install_name @executable_path/AntiWAUpdate.dylib \
-            -o AntiWAUpdate.dylib AntiWAUpdate.m
+          clang -target arm64-apple-ios15.1 -isysroot "$SDK" -O2 -Wall \
+            -dynamiclib -fuse-ld=lld -Wl,-undefined,dynamic_lookup \
+            -Wl,-install_name,@executable_path/AntiWAUpdate.dylib \
+            -o AntiWAUpdate-macos.dylib AntiWAUpdate.c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AntiWAUpdate-macos
+          path: AntiWAUpdate-macos.dylib
 
-      - name: Sign
+  build-linux:
+    name: Linux cross-compile (Mach-O)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          clang --version
+          ld.lld --version
+      - name: Compile
         run: |
           set -euo pipefail
-          brew install ldid >/dev/null 2>&1 || true
-          if command -v ldid >/dev/null 2>&1; then
-            ldid -S AntiWAUpdate.dylib
-            echo "signed with ldid"
-          else
-            codesign --force -s - AntiWAUpdate.dylib
-            echo "signed ad-hoc"
-          fi
-
-      - name: Inspect
-        run: |
-          ls -lh AntiWAUpdate.dylib
+          clang -target arm64-apple-ios15.1 -O2 -Wall -ffreestanding -nostdlibinc \
+            -dynamiclib -fuse-ld=lld -Wl,-undefined,dynamic_lookup \
+            -Wl,-install_name,@executable_path/AntiWAUpdate.dylib \
+            -o AntiWAUpdate.dylib AntiWAUpdate.c
           file AntiWAUpdate.dylib
-
-      - name: Upload
-        uses: actions/upload-artifact@v4
+          ls -lh AntiWAUpdate.dylib
+      - uses: actions/upload-artifact@v4
         with:
           name: AntiWAUpdate
           path: AntiWAUpdate.dylib
