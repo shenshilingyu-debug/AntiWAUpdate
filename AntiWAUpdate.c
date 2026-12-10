@@ -389,6 +389,7 @@ static void wa_hook_warn_expired(id_t self, SEL_t cmd, id_t from, id_t date)
 /* --- iOS version spoof --------------------------------------------------- */
 
 static void wa_replace(Class_t cls, const char *selName, IMP_t replacement, IMP_t *original, const char *label);
+static int wa_hook_selector_everywhere(const char *selName, IMP_t replacement, const char *label);
 
 
 /* 对外统一报 17.0.0。字符串接口和结构体接口都覆盖，避免同一份代码里
@@ -426,8 +427,11 @@ static id_t wa_spoof_version_full(void)
 static IMP_t gOrigSystemVersion = 0;
 static IMP_t gOrigVersionString = 0;
 
+static int gCallCount = 0;
+
 static id_t wa_hook_system_version(id_t self, SEL_t cmd)
 {
+    if (gCallCount < 60) { gCallCount++; wa_log("[call] UIDevice systemVersion"); }
     id_t spoof = wa_spoof_version();
     if (spoof != 0) return spoof;
     return ((id_t (*)(id_t, SEL_t))gOrigSystemVersion)(self, cmd);
@@ -445,6 +449,7 @@ typedef struct { long major; long minor; long patch; } wa_os_version_t;
 static wa_os_version_t wa_hook_operating_system_version(id_t self, SEL_t cmd)
 {
     (void)self; (void)cmd;
+    if (gCallCount < 60) { gCallCount++; wa_log("[call] NSProcessInfo operatingSystemVersion"); }
     wa_os_version_t v = { WA_SPOOF_MAJOR, 0, 0 };
     return v;
 }
@@ -469,6 +474,106 @@ static void wa_install_version_spoof(void)
                (IMP_t)wa_hook_operating_system_version, 0, "NSProcessInfo operatingSystemVersion");
     wa_replace(info, "isOperatingSystemAtLeastVersion:",
                (IMP_t)wa_hook_is_os_at_least, 0, "NSProcessInfo isOperatingSystemAtLeastVersion");
+}
+
+/* --- NSUserDefaults probe ------------------------------------------------ */
+
+/* Only report keys that could be a version/expiry switch, to keep it readable. */
+static int wa_key_interesting(const char *key)
+{
+    if (key == 0) return 0;
+    static const char *const needles[] = {
+        "expir", "Expir",
+        "upgrade", "Upgrade",
+        "update", "Update",
+        "version", "Version",
+        "platform", "Platform",
+        "iosversion", "iOSVersion",
+        "deprecat", "Deprecat",
+    };
+    for (unsigned long i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        if (strstr(key, needles[i]) != 0) return 1;
+    }
+    return 0;
+}
+
+static int gDefaultsLogs = 0;
+
+static void wa_log_kv(const char *what, const char *key, id_t value)
+{
+    if (gDefaultsLogs >= 80) return;
+    gDefaultsLogs++;
+    wa_log("[defaults] %s %s = %s", what, key, wa_str(value));
+}
+
+static IMP_t gOrigObjectForKey = 0;
+static IMP_t gOrigSetObjectForKey = 0;
+static IMP_t gOrigBoolForKey = 0;
+static IMP_t gOrigDictRep = 0;
+
+static id_t wa_hook_object_for_key(id_t self, SEL_t cmd, id_t key)
+{
+    id_t value = ((id_t (*)(id_t, SEL_t, id_t))gOrigObjectForKey)(self, cmd, key);
+    const char *k = wa_utf8(key);
+    if (wa_key_interesting(k)) wa_log_kv("read ", k, value);
+    return value;
+}
+
+static void wa_hook_set_object_for_key(id_t self, SEL_t cmd, id_t value, id_t key)
+{
+    const char *k = wa_utf8(key);
+    if (wa_key_interesting(k)) wa_log_kv("write", k, value);
+    ((void (*)(id_t, SEL_t, id_t, id_t))gOrigSetObjectForKey)(self, cmd, value, key);
+}
+
+static BOOL8 wa_hook_bool_for_key(id_t self, SEL_t cmd, id_t key)
+{
+    if (gOrigBoolForKey != 0) {
+        BOOL8 v = ((BOOL8 (*)(id_t, SEL_t, id_t))gOrigBoolForKey)(self, cmd, key);
+        const char *k = wa_utf8(key);
+        if (wa_key_interesting(k) && gDefaultsLogs < 80) {
+            gDefaultsLogs++;
+            wa_log("[defaults] bool  %s = %d", k, (int)v);
+        }
+        return v;
+    }
+    return 0;
+}
+
+static id_t wa_hook_dict_representation(id_t self, SEL_t cmd)
+{
+    id_t dict = ((id_t (*)(id_t, SEL_t))gOrigDictRep)(self, cmd);
+    if (dict != 0 && gDefaultsLogs < 60) {
+        id_t keys = wa_msg0(dict, "allKeys");
+        unsigned long n = 0;
+        if (keys != 0) {
+            n = ((unsigned long (*)(id_t, SEL_t))objc_msgSend)(keys, sel_registerName("count"));
+        }
+        for (unsigned long i = 0; i < n; i++) {
+            id_t key = ((id_t (*)(id_t, SEL_t, unsigned long))objc_msgSend)(keys,
+                        sel_registerName("objectAtIndex:"), i);
+            const char *k = wa_utf8(key);
+            if (!wa_key_interesting(k)) continue;
+            id_t v = ((id_t (*)(id_t, SEL_t, id_t))objc_msgSend)(dict,
+                        sel_registerName("objectForKey:"), key);
+            wa_log_kv("dump", k, v);
+        }
+    }
+    return dict;
+}
+
+static void wa_install_defaults_probe(void)
+{
+    Class_t d = (Class_t)objc_getClass("NSUserDefaults");
+    if (d == 0) {
+        wa_log("[skip] NSUserDefaults missing");
+        return;
+    }
+    wa_replace(d, "objectForKey:", (IMP_t)wa_hook_object_for_key, &gOrigObjectForKey, "defaults objectForKey:");
+    wa_replace(d, "setObject:forKey:", (IMP_t)wa_hook_set_object_for_key, &gOrigSetObjectForKey, "defaults setObject:forKey:");
+
+    /* Subclasses may override; patch those too for bool/integer reads. */
+    wa_hook_selector_everywhere("boolForKey:", (IMP_t)wa_hook_bool_for_key, "defaults boolForKey:");
 }
 
 /* --- install ------------------------------------------------------------- */
@@ -567,7 +672,7 @@ static void antiwa_init(void)
 {
     if (wa_disabled()) return;
 
-    wa_log("[init] AntiWAUpdate v7 loaded (spoof 17.0.0)");
+    wa_log("[init] AntiWAUpdate v8 loaded (probe)");
 
     wa_replace((Class_t)objc_getClass("UIViewController"),
                "presentViewController:animated:completion:",
@@ -587,6 +692,7 @@ static void antiwa_init(void)
 
     wa_hook_update_gate();
     wa_install_version_spoof();
+    wa_install_defaults_probe();
 
     /* v5 的过期状态 hook 会绕过 iOS 版本门槛，实测导致闪退：那个门槛存在的
        原因就是这版 App 在该 iOS 上跑不起来。这里默认关闭，保留代码备查。
